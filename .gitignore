@@ -221,3 +221,15 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# JavaScript dependencies and generated build output
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# Local application database
+backend/data/
+
+# Generated evaluation artifacts
+evaluation/results.json
+evaluation/benchmark_results.json

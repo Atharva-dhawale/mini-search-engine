@@ -22,31 +22,29 @@ similarity formula. This README describes the system **as it exists after those 
 
 ## 1. Architecture
 
-```text
-                    +-------------+
-   Upload (.txt/    |   React +   |
-   .md/.pdf) ------>|  TypeScript |<-- Search page / Documents page / Stats page
-                    |  (Vite)     |
-                    +------+------+
-                           | HTTP (JSON)
-                    +------v------+
-                    |   FastAPI    |
-                    |  (app/api)   |
-                    +------+------+
-                           |
-           +---------------+---------------+
-           v               v               v
-   +---------------+ +-----------+ +----------------+
-   |  Ingestion     | |  Search   | |   Database      |
-   |  (txt/md/pdf   | |  Engine   | |   (SQLite)       |
-   |  -> clean text)| |           | |                  |
-   +---------------+ | tokenizer | |  documents        |
-                      | index     | |  terms             |
-                      | tfidf     | |  postings           |
-                      | bm25      | |  index_meta           |
-                      | ranker    | +----------------+
-                      | snippet   |
-                      +-----------+
+```mermaid
+flowchart TD
+    Browser[Browser]
+    UI[React and TypeScript UI<br/>Vite in development, Nginx in Docker]
+    API[FastAPI routes]
+    Ingest[Document ingestion<br/>TXT, Markdown, PDF]
+    Engine[SearchEngine]
+    Index[In-memory inverted and forward indexes]
+    Rank[Candidate retrieval and TF-IDF or BM25 ranking]
+    SQLite[(SQLite<br/>documents, terms, postings, metadata)]
+    Snippet[Snippet generation and highlighting]
+
+    Browser --> UI
+    UI -->|/api requests| API
+    API --> Ingest
+    Ingest --> Engine
+    Engine --> Index
+    Engine --> SQLite
+    SQLite -->|index loaded at startup| Index
+    Index --> Rank
+    Rank --> Snippet
+    Snippet --> API
+    API --> Browser
 ```
 
 ```text
@@ -57,6 +55,13 @@ Document -> Text Extraction -> Tokenization -> Normalization -> Stopword Removal
 
 Document storage, index storage, search logic, the API, and the frontend are separate
 modules (`app/documents`, `app/database`, `app/search`, `app/api`, `frontend/src`).
+
+## Application screenshot
+
+The screenshot below was captured from the Docker Compose app after uploading the
+included virtual-memory sample document and searching for `virtual memory`.
+
+![MiniSearch search results for virtual memory](docs/screenshots/search-results.png)
 
 ## 2. How the inverted index works
 
@@ -246,9 +251,9 @@ indexing time and search latency. Run it: `python evaluation/benchmark.py`.
 
 | Documents | Index Time | Avg Search Latency | Vocabulary |
 |---|---|---|---|
-| 50 | 0.161s | 0.21ms | 113 terms |
-| 100 | 0.322s | 0.38ms | 163 terms |
-| 500 | 1.798s | 1.80ms | 563 terms |
+| 50 | 0.3281s | 0.197ms | 113 terms |
+| 100 | 0.5526s | 0.358ms | 163 terms |
+| 500 | 3.3935s | 1.711ms | 563 terms |
 
 **What "search latency" measures, precisely** (an explicit audit requirement — "make
 sure search latency measures the search operation itself rather than unrelated database
@@ -260,22 +265,10 @@ latency for `/api/stats` — those happen after the timer stops. An earlier vers
 benchmark included all of that in the reported number, which meant "search latency" was
 dominated by SQLite connection overhead and snippet-regex work rather than by the actual
 retrieval/ranking algorithm being benchmarked — the thing the benchmark exists to
-measure. With that overhead excluded, the true search cost is visibly near-flat as the
-corpus grows 10x (0.21ms → 1.80ms, well under linear), which is what an inverted index
-should give you. In practice, full HTTP response time (including snippet generation and
-the DB fetch) will be somewhat higher than these numbers — that's expected and is response
-formatting cost, not search cost.
-
-**This benchmark caught a real O(N²) bug during the original build**, and a second
-inefficiency during this audit. First: an early version rewrote the *entire* postings
-table on every single document upload, making per-document persistence cost proportional
-to the whole index's size — 500 documents measured at 20.9 seconds. Fixed by writing
-only the new document's own rows (`upsert_document_postings`), bringing 500-document
-indexing to ~1.7s. Second, found during this audit: `remove_document` and its persistence
-counterpart were scanning the *entire vocabulary* (O(V)) to find one document's postings,
-instead of using the forward index to go straight to that document's own terms (O(doc
-terms)) — fixed alongside the cosine-similarity fix in section 3, since both needed the
-same forward-index structure.
+measure. In the 2026-12-19 run above, average measured search latency was 0.197ms at 50
+documents and 1.711ms at 500 documents. Full HTTP response time will be higher because
+fetching result text and generating snippets happen outside this timer. These timings are
+specific to this run and machine; they are not performance guarantees.
 
 ## 8. Design decisions
 
@@ -382,14 +375,22 @@ minisearch/
 │   │   │   └── engine.py         SearchEngine: DB + index + ranking + locking
 │   │   └── models/schemas.py     Pydantic request/response models
 │   ├── tests/                    pytest suite (76 tests)
-│   └── requirements.txt
+│   ├── requirements.txt          Python version constraints
+│   ├── requirements.lock.txt     exact dependency versions used by CI/Docker
+│   ├── Dockerfile
+│   └── .dockerignore
 ├── frontend/                     React + Vite + TypeScript
+│   ├── package-lock.json         exact frontend dependency tree
+│   ├── Dockerfile
+│   └── .dockerignore
 ├── evaluation/
 │   ├── dataset/queries.json      15 hand-labeled evaluation queries
 │   ├── evaluate.py                Precision/Recall/F1/MRR for TF-IDF vs BM25
 │   ├── test_evaluate.py           Unit tests for the metrics themselves (12 tests)
 │   └── benchmark.py               Indexing time + search latency at 50/100/500 docs
 ├── sample_documents/              12-document corpus used by evaluate.py
+├── docs/screenshots/search-results.png
+├── .github/workflows/ci.yml
 ├── docker-compose.yml
 ├── AUDIT.md                       Full audit trail: what was checked, found, and fixed
 ├── PYTHON_3_14_NOTES.md            Python 3.14 / Windows dependency update notes
@@ -398,38 +399,52 @@ minisearch/
 
 ## Running it
 
-**Local (without Docker):**
+**Local development (two terminals):**
 
 ```bash
-# Backend
-cd backend
-pip install -r requirements.txt
-uvicorn app.main:app --reload   # http://localhost:8000, docs at /docs
+# Run from the repository root.
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r backend/requirements.lock.txt
 
-# Frontend (separate terminal)
+# Backend terminal
+cd backend
+uvicorn app.main:app --reload   # http://localhost:8000; API docs at /docs
+```
+
+```bash
+# Frontend terminal
 cd frontend
-npm install
+npm ci
 npm run dev                      # http://localhost:5173
 ```
 
-**Docker:**
+The Vite development server proxies `/api` requests to the backend on port 8000.
+
+**Docker Compose:**
 
 ```bash
 docker compose up --build
 # frontend: http://localhost:5173
 # backend:  http://localhost:8000/docs
+# stop with: docker compose down
 ```
 
-**Tests, evaluation, benchmark:**
+**Tests and evaluation (from the repository root):**
 
 ```bash
-cd backend && pip install -r requirements.txt
-pytest tests/ -v
+source .venv/bin/activate
+python -m pytest backend/tests evaluation/test_evaluate.py -q
+python evaluation/evaluate.py --k 5
+python evaluation/benchmark.py --sizes 50,100,500
+```
 
-cd ../evaluation
-python test_evaluate.py     # or: pytest test_evaluate.py
-python evaluate.py --k 5
-python benchmark.py --sizes 50,100,500
+For frontend type-checking and production build:
+
+```bash
+cd frontend
+npm ci
+npm run build
 ```
 
 ## API reference
@@ -447,27 +462,26 @@ GET    /api/stats                 index-level statistics
 POST   /api/index/rebuild         full re-tokenize + rebuild from stored documents
 ```
 
-## On how this was built, audited, and tested
+## Verification results
 
-This project went through two passes in an environment with **no internet access**, so
-the Python packages in `requirements.txt` (FastAPI, uvicorn, pydantic, pytest, httpx) and
-the frontend's npm packages (react-router-dom, vite, @types/react, etc.) could not be
-installed there in either pass. What *was* verified for real, in both passes: the entire
-information-retrieval core (tokenizer, inverted index, TF-IDF, BM25, snippet generation,
-document ingestion including real PDF parsing and malformed-PDF handling, SQLite
-persistence, and the `SearchEngine` orchestration layer including a real multi-threaded
-concurrency stress test) — 69 of 76 backend tests, plus all 12 evaluation-metric tests, run
-directly and passing, alongside the hand-calculated cosine-similarity and BM25-saturation
-checks documented above. `AUDIT.md` has the full list of what was inspected, what was
-found broken, and what was fixed, with before/after evidence for each.
+Verified locally on 2026-12-19 using Python 3.12.3, the committed Python lock, npm's
+lockfile, and Docker Compose:
 
-Not executable in this environment: the FastAPI HTTP layer itself (7 tests in
-`tests/test_api.py`) and the frontend build (`npm run build`, `tsc`). Both were reviewed
-by hand — the API layer is straightforward, syntax-checked FastAPI wiring; the frontend
-was manually type-audited against React/TypeScript semantics (two real type-import bugs
-were found and fixed this way in an earlier pass). A genuine attempt was made to
-type-check the frontend using a partial local TypeScript toolchain found in this sandbox,
-but the specific package versions the project depends on (`react-router-dom`, `@types/react`)
-were not available offline, so that attempt is reported honestly as inconclusive rather
-than claimed as a pass. Run `pytest tests/test_api.py -v` and `npm run build` after
-installing dependencies to verify both.
+- **Python:** 88 tests passed, including backend API tests and evaluation-metric tests.
+  Pytest reported one `StarletteDeprecationWarning`: Starlette currently falls back to
+  `httpx` for `TestClient` and recommends `httpx2`. No tests were skipped.
+- **Frontend:** `npm ci` and `npm run build` passed; the build includes the TypeScript
+  project check.
+- **Containers:** `docker compose up --build` built and started both services. The
+  backend health endpoint returned `{"status":"ok"}`; a sample document upload and
+  BM25 search returned the expected document; the frontend loaded through Nginx and its
+  `/api/health` proxy returned `{"status":"ok"}`.
+- **Evaluation:** on the 12-document, 15-query sample set at K=5, both TF-IDF and BM25
+  measured Precision@5 `0.307`, Recall@5 `0.967`, F1@5 `0.457`, and MRR `1.000`.
+- **Benchmark:** see the table above. These timings are machine-specific, not
+  performance guarantees.
+
+The GitHub Actions workflow runs the locked Python test suite and locked frontend build
+on pushes and pull requests to `main`. It has not yet run on GitHub; these changes are
+currently local. `AUDIT.md` retains details of the earlier offline audit and its
+limitations.
